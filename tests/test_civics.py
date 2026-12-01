@@ -254,5 +254,85 @@ class Mock(unittest.TestCase):
             self.assertTrue(f.exists())
 
 
+class StartOverAndDelivered(unittest.TestCase):
+    """Completion sprint (Dec 2026): days delivered, Start over and migration of older progress files."""
+
+    def _two_days(self, state=None):
+        p = C.init('2025', False, 10, '2026-11-25', salt='t', state=state)
+        d1, d2 = dt.date(2026, 11, 25), dt.date(2026, 11, 26)
+        for day in (d1, d2):
+            C.mark_delivered(p, day)
+            t = C.today(p, day)
+            for cid in t['reviews'] + t['new']:
+                C.record(p, day, cid, 'right')
+            C.log_session(p, day, 8, 'drill')
+        p['mocks'].append({'date': '2026-11-29', 'right': 12, 'wrong': 3, 'asked': 15, 'passed': True})
+        return p, d2
+
+    def test_delivered_counts_each_day_once(self):
+        p, d2 = self._two_days()
+        self.assertEqual(C.mark_delivered(p, d2), 2)  # same day again: still 2
+        self.assertEqual(C.stats(p, d2)['days_delivered'], 2)
+        self.assertIn('Days a practice set was sent: 2', C.report(p, d2))
+
+    def test_old_file_without_delivered_migrates(self):
+        p, d2 = self._two_days()
+        del p['delivered']  # a progress file written before Dec 2026
+        self.assertEqual(C.stats(p, d2)['days_delivered'], 2)  # default: the study days already logged
+        self.assertEqual(C.mark_delivered(p, d2 + dt.timedelta(days=1)), 3)
+        old_line = re.sub(r' delivered=\d+', '', C.snapshot(p))  # a memory line saved before Dec 2026
+        self.assertNotIn('delivered=', old_line)
+        q = C.restore(old_line, 't')
+        self.assertEqual(C.stats(q, d2)['days_delivered'], C.stats(q, d2)['study_days_total'])
+
+    def test_restart_keeps_streak_days_minutes_mocks(self):
+        p, d2 = self._two_days()
+        before = C.stats(p, d2)
+        practiced_before = sum(x['practiced'] for x in before['standards'])
+        r = C.restart(p, d2, 't')
+        self.assertTrue(r['ok'])
+        after = C.stats(p, d2)
+        self.assertEqual(after['unseen'], after['total'])  # position 0: every question back to Not seen yet
+        self.assertEqual(len(p['new_order']), after['total'])
+        for k in ('streak', 'study_days_total', 'minutes_total', 'days_delivered', 'recent_mocks'):
+            self.assertEqual(after[k], before[k], k)
+        self.assertEqual(sum(x['practiced'] for x in after['standards']), practiced_before)
+        # Nit 1: a question attempted before and again after the restart is counted once
+        day3 = d2 + dt.timedelta(days=1)
+        t = C.today(p, day3)
+        for cid in t['reviews'] + t['new']:
+            C.record(p, day3, cid, 'right')
+        again = sum(x['practiced'] for x in C.stats(p, day3)['standards'])
+        total_tags = sum(len(Q[c]['standards']) for c in set(p['ever_seen']) | set(p['cards']))
+        self.assertEqual(again, total_tags)
+        self.assertEqual(C.stats(p, day3)['streak'], 3)
+        self.assertEqual(C.today(p, day3 + dt.timedelta(days=1))['reviews'], [])  # boxes really reset
+
+    def test_restart_with_state_puts_local_first_and_survives_restore(self):
+        p, d2 = self._two_days(state='OH')
+        C.restart(p, d2, 't')
+        first = Q[p['new_order'][0]]
+        self.assertIn(first['current_answer_key'], C.LOCAL_KEYS)
+        line = C.snapshot(p)
+        self.assertIn('ever=', line)
+        q = C.restore(line, 't')
+        self.assertEqual(sorted(q['ever_seen']), sorted(p['ever_seen']))
+        self.assertEqual(C.stats(q, d2)['days_delivered'], 2)
+        self.assertEqual(sum(x['practiced'] for x in C.stats(q, d2)['standards']),
+                         sum(x['practiced'] for x in C.stats(p, d2)['standards']))
+
+    def test_cli_restart_and_mark_delivered(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / 'p.json'
+            p, d2 = self._two_days()
+            f.write_text(json.dumps(p))
+            run = lambda *a: json.loads(subprocess.run([sys.executable, str(ROOT / 'scripts' / 'civics.py'), *a],
+                                                       capture_output=True, text=True, check=True).stdout)
+            self.assertEqual(run('mark-delivered', '--progress', str(f), '--date', '2026-11-27')['days_delivered'], 3)
+            self.assertTrue(run('restart', '--progress', str(f), '--date', '2026-11-27', '--salt', 't')['ok'])
+            self.assertEqual(run('stats', '--progress', str(f), '--date', '2026-11-27')['days_delivered'], 3)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=1)

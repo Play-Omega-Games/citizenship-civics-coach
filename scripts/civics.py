@@ -19,6 +19,8 @@ and live lookups for answers that change. Standard library only. Data paths are 
     python3 scripts/civics.py report --progress state/progress.json --date 2026-11-29     # printable report (Markdown)
     python3 scripts/civics.py snapshot --progress state/progress.json      # one line for memory
     python3 scripts/civics.py restore --line "<snapshot>" --salt <salt> --out state/progress.json
+    python3 scripts/civics.py mark-delivered --progress state/progress.json --date 2026-11-25   # a drill or mock was sent today
+    python3 scripts/civics.py restart --progress state/progress.json --date 2026-12-01 --salt <salt>   # Start over, same test
     python3 scripts/civics.py validate
 """
 import argparse
@@ -203,13 +205,14 @@ def log_session(p, day, minutes, kind):
 def standards_practiced(p):
     std = {s['code']: s for s in json.loads((ROOT / 'data' / 'standards.json').read_text())['standards']}
     rows = {}
+    ever = set(p.get('ever_seen', []))
     for q in deck(p['version'], p['senior']):
         for code in q.get('standards', []):
             r = rows.setdefault(code, {'code': code, 'text': std[code]['text'], 'band': std[code]['band'],
                                        'activity': std[code]['activity'], 'questions': 0, 'practiced': 0, 'solid': 0})
             r['questions'] += 1
             c = p['cards'].get(q['id'])
-            if c and c.get('seen', 0) > 0:  # attempted at least once, right or wrong
+            if (c and c.get('seen', 0) > 0) or q['id'] in ever:  # attempted at least once, right or wrong; once per question, also after a restart
                 r['practiced'] += 1
             if c and c['box'] >= 4:
                 r['solid'] += 1
@@ -250,6 +253,8 @@ def stats(p, day):
         'minutes_total': sum(x['minutes'] for x in p.get('sessions', [])) + p.get('restored_minutes', 0),
         'minutes_last_7': sum(x['minutes'] for x in p.get('sessions', []) if (day - d(x['date'])).days < 7),
         'standards': standards_practiced(p),
+        'days_delivered': delivered_days(p),
+        'restarts': len(p.get('restarts', [])),
         'mock_passes_in_a_row': next((i for i, m in enumerate(reversed(p['mocks'])) if not m['passed']), len(p['mocks'])),
     }
 
@@ -262,8 +267,12 @@ def snapshot(p):
     m = ','.join(f"{x['date']}:{x['right']}/{x['asked']}" for x in p['mocks'][-4:])
     days = len({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p['log'] if e[1] != 'restored'}) + p.get('restored_days', 0)
     mins = sum(x['minutes'] for x in p.get('sessions', [])) + p.get('restored_minutes', 0)
+    ever = set(p.get('ever_seen', []))
+    extra = f" delivered={delivered_days(p)}"
+    if ever:
+        extra += ' ever=' + ''.join('1' if i in ever else '0' for i in ids) + f" restarts={len(p.get('restarts', []))}"
     return (f"v={p['version']} senior={int(p['senior'])} daily={p['daily']} start={p['start']} interview={p.get('interview') or '-'} "
-            f"last={last or '-'} days={days} minutes={mins} held={','.join(p.get('held', [])) or '-'} boxes={boxes} mocks={m or '-'}")
+            f"last={last or '-'} days={days} minutes={mins} held={','.join(p.get('held', [])) or '-'} boxes={boxes} mocks={m or '-'}" + extra)
 
 
 def restore(line, salt=None):
@@ -288,7 +297,56 @@ def restore(line, salt=None):
         p['log'].append([last.isoformat(), 'restored', 'r'])
     p['restored_days'] = int(kv.get('days', 0))
     p['restored_minutes'] = int(kv.get('minutes', 0))
+    # Older lines (before Dec 2026) have no delivered=: every study day was a delivered day.
+    p['delivered'] = []
+    p['restored_delivered'] = int(kv.get('delivered', kv.get('days', 0)))
+    if kv.get('ever'):
+        p['ever_seen'] = [i for i, f in zip(ids, kv['ever']) if f == '1']
+        p['restarts'] = ['restored'] * int(kv.get('restarts', 1))
     return p
+
+
+def delivered_days(p):
+    """Days a drill or mock was sent. Older progress files (before Dec 2026) have no 'delivered' list:
+    every day with a logged session or answer was a delivered day, plus any count carried by restore."""
+    if 'delivered' in p:
+        return len(set(p['delivered'])) + p.get('restored_delivered', 0)
+    return len({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'}) \
+        + p.get('restored_delivered', p.get('restored_days', 0))
+
+
+def migrate_delivered(p):
+    """Older progress files (before Dec 2026) have no 'delivered' list: start it from the study days already logged."""
+    if 'delivered' not in p:
+        p['delivered'] = sorted({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'})
+        if 'restored_delivered' not in p and p.get('restored_days'):
+            p['restored_delivered'] = p['restored_days']
+    return p
+
+
+def mark_delivered(p, day):
+    """Count today once as a delivered day. Migrates an older file first, so no earlier day is lost."""
+    migrate_delivered(p)
+    if day.isoformat() not in p['delivered']:
+        p['delivered'].append(day.isoformat())
+    return delivered_days(p)
+
+
+def restart(p, day, salt=None):
+    """Start over on the same test: every question goes back to Not seen yet, and the new-question order starts again
+    at position 0. Kept: settings, held questions, the answer log (so the streak and study days hold), sessions and
+    minutes, practice tests, delivered days. Questions attempted before are remembered in 'ever_seen' so standards
+    practiced counts each question once, not again after the restart."""
+    ever = set(p.get('ever_seen', [])) | {cid for cid, c in p['cards'].items() if c.get('seen', 0) > 0}
+    migrate_delivered(p)
+    fresh = init(p['version'], p['senior'], p['daily'], p['start'], p.get('interview'), salt)
+    p['cards'] = {}
+    p['new_order'] = fresh['new_order']
+    p['ever_seen'] = sorted(ever)
+    p.setdefault('restarts', []).append(day.isoformat())
+    promoted = promote_local(p, salt)  # None when no state is set (local questions are held)
+    return {'ok': True, 'questions': len(p['new_order']), 'first_new': p['new_order'][0], 'promoted': promoted,
+            'kept': ['streak', 'study days', 'minutes', 'practice tests', 'days delivered', 'local answers', 'settings']}
 
 
 def report(p, day, name=None):
@@ -297,7 +355,8 @@ def report(p, day, name=None):
     r = st['mock_rule']
     lines = [f"# Civics study report{(' for ' + name) if name else ''}", '',
              f"Test: {p['version']} civics test{' (65/20 list)' if p['senior'] else ''}. Report date: {day.isoformat()}.", '',
-             '## Attendance', f"- Study days: {st['study_days_total']}", f"- Minutes logged: {st['minutes_total']}", '',
+             '## Attendance', f"- Study days: {st['study_days_total']}", f"- Days a practice set was sent: {st['days_delivered']}",
+             f"- Minutes logged: {st['minutes_total']}", '',
              '## Progress', f"- Questions in plan: {st['total']}", f"- Not seen yet: {st['unseen']}",
              f"- Solid (box 4 or 5): {st['solid']}", f"- Mastered (box 5): {st['mastered']}", '',
              '## Practice tests', f"Rule: up to {r['asked']} asked, pass at {r['pass_at']} right.", '']
@@ -510,6 +569,8 @@ def main():
     a = sp.add_parser('report'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True); a.add_argument('--name')
     a = sp.add_parser('snapshot'); a.add_argument('--progress', required=True)
     a = sp.add_parser('restore'); a.add_argument('--line', required=True); a.add_argument('--salt'); a.add_argument('--out', required=True)
+    a = sp.add_parser('mark-delivered'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True)
+    a = sp.add_parser('restart'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True); a.add_argument('--salt')
     sp.add_parser('validate')
     x = ap.parse_args()
 
@@ -573,6 +634,16 @@ def main():
         Path(x.out).parent.mkdir(parents=True, exist_ok=True)
         Path(x.out).write_text(json.dumps(p, indent=1))
         out({'ok': True, 'cards_restored': len(p['cards'])})
+    elif x.cmd == 'mark-delivered':
+        p = json.loads(Path(x.progress).read_text())
+        n = mark_delivered(p, d(x.date))
+        Path(x.progress).write_text(json.dumps(p, indent=1))
+        out({'ok': True, 'days_delivered': n})
+    elif x.cmd == 'restart':
+        p = json.loads(Path(x.progress).read_text())
+        r = restart(p, d(x.date), x.salt)
+        Path(x.progress).write_text(json.dumps(p, indent=1))
+        out(r)
     elif x.cmd == 'validate':
         r = validate(); out(r); sys.exit(0 if r['ok'] else 1)
 
