@@ -333,6 +333,40 @@ class StartOverAndDelivered(unittest.TestCase):
             self.assertTrue(run('restart', '--progress', str(f), '--date', '2026-11-27', '--salt', 't')['ok'])
             self.assertEqual(run('stats', '--progress', str(f), '--date', '2026-11-27')['days_delivered'], 3)
 
+    def test_paused_day_holds_the_streak(self):
+        p, d2 = self._two_days()
+        self.assertEqual(C.stats(p, d2)['streak'], 2)
+        gap = d2 + dt.timedelta(days=1)
+        C.pause(p, gap)
+        self.assertEqual(C.stats(p, gap)['streak'], 2)  # paused, no drill, streak holds
+        nxt = gap + dt.timedelta(days=1)
+        C.resume(p, nxt)
+        C.mark_delivered(p, nxt)
+        t = C.today(p, nxt)
+        for cid in t['reviews'] + t['new']:
+            C.record(p, nxt, cid, 'right')
+        self.assertEqual(C.stats(p, nxt)['streak'], 3)
+        self.assertNotIn(nxt.isoformat(), p['paused_days'])
+        self.assertIn(gap.isoformat(), p['paused_days'])
+        # An older file with no paused_days still uses the previous rule: one day after the last
+        # study day keeps the streak (stats looks back from yesterday), two days after it resets.
+        q, d2b = self._two_days()
+        self.assertIsNone(q.get('paused_days'))
+        self.assertEqual(C.stats(q, d2b + dt.timedelta(days=1))['streak'], 2)
+        self.assertEqual(C.stats(q, d2b + dt.timedelta(days=2))['streak'], 0)
+
+    def test_snapshot_restores_paused_days(self):
+        p, d2 = self._two_days()
+        C.pause(p, d2 + dt.timedelta(days=1))
+        line = C.snapshot(p)
+        self.assertIn('paused=', line)
+        q = C.restore(line, 't')
+        self.assertEqual(q['paused_days'], p['paused_days'])
+        # A snapshot only carries the last study date in the log, so the streak is 1, not 2.
+        # The paused day must not zero it.
+        self.assertEqual(C.stats(q, d2 + dt.timedelta(days=1))['streak'], 1)
+
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

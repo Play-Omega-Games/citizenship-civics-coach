@@ -21,6 +21,8 @@ and live lookups for answers that change. Standard library only. Data paths are 
     python3 scripts/civics.py restore --line "<snapshot>" --salt <salt> --out state/progress.json
     python3 scripts/civics.py mark-delivered --progress state/progress.json --date 2026-11-25   # a drill or mock was sent today
     python3 scripts/civics.py restart --progress state/progress.json --date 2026-12-01 --salt <salt>   # Start over, same test
+    python3 scripts/civics.py pause --progress state/progress.json --date 2026-12-03                 # hold the streak
+    python3 scripts/civics.py resume --progress state/progress.json --date 2026-12-04
     python3 scripts/civics.py validate
 """
 import argparse
@@ -219,6 +221,41 @@ def standards_practiced(p):
     return list(rows.values())
 
 
+def study_streak(p, day):
+    """Scheduled study days in a row that had a drill or mock, walking back from day.
+    Days in paused_days do not break the streak (a trip or a busy week). A gap that is
+    not paused does. Older progress files have no paused_days list: treat it as empty."""
+    paused = set(p.get('paused_days', []))
+    days = {e[0] for e in p.get('log', [])}  # includes a restore sentinel, so a snapshot still has a last study day
+    streak, cur = 0, day
+    if days and max(days) < day.isoformat() and day.isoformat() not in paused:
+        cur = day - dt.timedelta(days=1)
+    while True:
+        iso = cur.isoformat()
+        if iso in days:
+            streak += 1
+            cur -= dt.timedelta(days=1)
+        elif iso in paused:
+            cur -= dt.timedelta(days=1)
+        else:
+            break
+    return streak
+
+
+def pause(p, day):
+    days = p.setdefault('paused_days', [])
+    if day.isoformat() not in days:
+        days.append(day.isoformat())
+    return {'paused_days': days}
+
+
+def resume(p, day):
+    """Clear paused days on or after today, so the plan starts again."""
+    days = [d for d in p.get('paused_days', []) if d < day.isoformat()]
+    p['paused_days'] = days
+    return {'paused_days': days}
+
+
 def stats(p, day):
     qs = deck(p['version'], p['senior'])
     boxes = {b: 0 for b in range(0, 6)}
@@ -232,12 +269,7 @@ def stats(p, day):
         cats[key]['total'] += 1
         cats[key]['box4plus'] += b >= 4
     days = sorted({e[0] for e in p['log']})
-    streak, cur = 0, day
-    if days and d(days[-1]) < day:
-        cur = day - dt.timedelta(days=1)
-    while cur.isoformat() in days:
-        streak += 1
-        cur -= dt.timedelta(days=1)
+    streak = study_streak(p, day)
     r = RULES[(p['version'], p['senior'])]
     last_mocks = p['mocks'][-4:]
     return {
@@ -269,6 +301,8 @@ def snapshot(p):
     mins = sum(x['minutes'] for x in p.get('sessions', [])) + p.get('restored_minutes', 0)
     ever = set(p.get('ever_seen', []))
     extra = f" delivered={delivered_days(p)}"
+    if p.get('paused_days'):
+        extra += ' paused=' + ','.join(p['paused_days'])
     if ever:
         extra += ' ever=' + ''.join('1' if i in ever else '0' for i in ids) + f" restarts={len(p.get('restarts', []))}"
     return (f"v={p['version']} senior={int(p['senior'])} daily={p['daily']} start={p['start']} interview={p.get('interview') or '-'} "
@@ -303,6 +337,8 @@ def restore(line, salt=None):
     if kv.get('ever'):
         p['ever_seen'] = [i for i, f in zip(ids, kv['ever']) if f == '1']
         p['restarts'] = ['restored'] * int(kv.get('restarts', 1))
+    if kv.get('paused') and kv['paused'] != '-':
+        p['paused_days'] = kv['paused'].split(',')
     return p
 
 
@@ -571,6 +607,8 @@ def main():
     a = sp.add_parser('restore'); a.add_argument('--line', required=True); a.add_argument('--salt'); a.add_argument('--out', required=True)
     a = sp.add_parser('mark-delivered'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True)
     a = sp.add_parser('restart'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True); a.add_argument('--salt')
+    a = sp.add_parser('pause'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True)
+    a = sp.add_parser('resume'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True)
     sp.add_parser('validate')
     x = ap.parse_args()
 
@@ -642,6 +680,16 @@ def main():
     elif x.cmd == 'restart':
         p = json.loads(Path(x.progress).read_text())
         r = restart(p, d(x.date), x.salt)
+        Path(x.progress).write_text(json.dumps(p, indent=1))
+        out(r)
+    elif x.cmd == 'pause':
+        p = json.loads(Path(x.progress).read_text())
+        r = pause(p, d(x.date))
+        Path(x.progress).write_text(json.dumps(p, indent=1))
+        out(r)
+    elif x.cmd == 'resume':
+        p = json.loads(Path(x.progress).read_text())
+        r = resume(p, d(x.date))
         Path(x.progress).write_text(json.dumps(p, indent=1))
         out(r)
     elif x.cmd == 'validate':
