@@ -23,6 +23,8 @@ and live lookups for answers that change. Standard library only. Data paths are 
     python3 scripts/civics.py restart --progress state/progress.json --date 2026-12-01 --salt <salt>   # Start over, same test
     python3 scripts/civics.py pause --progress state/progress.json --date 2026-12-03                 # hold the streak
     python3 scripts/civics.py resume --progress state/progress.json --date 2026-12-04
+    python3 scripts/civics.py set-interview --profile state/profile.json --date 2027-02-15
+    python3 scripts/civics.py set-interview --profile state/profile.json --clear
     python3 scripts/civics.py validate
 """
 import argparse
@@ -221,12 +223,43 @@ def standards_practiced(p):
     return list(rows.values())
 
 
+def study_days(p, include_restored=False, through=None):
+    """Deduped dates that count as studied: the answer log, logged sessions, or saved mocks.
+    A mock-only day (or a session with no record() calls) still counts. Restored snapshot
+    sentinels in the log are included only when include_restored is true (study_streak uses
+    that so a snapshot still has a last study day). through (a date or ISO string) keeps
+    only dates on or before that day, so a later mock does not change an earlier streak."""
+    days = set()
+    for e in p.get('log', []):
+        if include_restored or e[1] != 'restored':
+            days.add(e[0])
+    for x in p.get('sessions', []):
+        if x.get('date'):
+            days.add(x['date'])
+    for m in p.get('mocks', []):
+        if m.get('date'):
+            days.add(m['date'])
+    if through is not None:
+        cap = through if isinstance(through, str) else through.isoformat()
+        days = {x for x in days if x <= cap}
+    return days
+
+
+def study_days_total(p):
+    """All-time study day count. After a snapshot restore, restored_days already includes
+    earlier mock and session days, so those dates are not counted again."""
+    days = {x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'}
+    if not p.get('restored_days'):
+        days |= {m['date'] for m in p.get('mocks', []) if m.get('date')}
+    return len(days) + p.get('restored_days', 0)
+
+
 def study_streak(p, day):
     """Scheduled study days in a row that had a drill or mock, walking back from day.
     Days in paused_days do not break the streak (a trip or a busy week). A gap that is
     not paused does. Older progress files have no paused_days list: treat it as empty."""
     paused = set(p.get('paused_days', []))
-    days = {e[0] for e in p.get('log', [])}  # includes a restore sentinel, so a snapshot still has a last study day
+    days = study_days(p, include_restored=True, through=day)
     streak, cur = 0, day
     if days and max(days) < day.isoformat() and day.isoformat() not in paused:
         cur = day - dt.timedelta(days=1)
@@ -240,6 +273,16 @@ def study_streak(p, day):
         else:
             break
     return streak
+
+
+def set_interview(profile, date=None, progress=None):
+    """Set or clear the interview date on the profile (and on progress when given).
+    date is a datetime.date, or None to clear."""
+    iso = date.isoformat() if date is not None else None
+    profile['interview'] = iso
+    if progress is not None:
+        progress['interview'] = iso
+    return {'ok': True, 'interview': iso}
 
 
 def pause(p, day):
@@ -268,20 +311,20 @@ def stats(p, day):
         cats.setdefault(key, {'total': 0, 'box4plus': 0})
         cats[key]['total'] += 1
         cats[key]['box4plus'] += b >= 4
-    days = sorted({e[0] for e in p['log']})
+    studied = study_days(p, through=day)
     streak = study_streak(p, day)
     r = RULES[(p['version'], p['senior'])]
     last_mocks = p['mocks'][-4:]
     return {
         'total': len(qs), 'unseen': boxes[0], 'boxes': {str(b): boxes[b] for b in range(1, 6)},
         'solid': boxes[4] + boxes[5],  # box 4 or 5 = answered right at least 4 times in a row
-        'categories': cats, 'study_days': len(days), 'streak': streak,
+        'categories': cats, 'study_days': len(studied), 'streak': streak,
         'due_tomorrow': len(due(p, day + dt.timedelta(days=1))),
         'days_to_interview': (d(p['interview']) - day).days if p.get('interview') else None,
         'mock_rule': r, 'recent_mocks': last_mocks,
         'mastered': boxes[5],  # Library Card "collected": questions in box 5
-        'days_log': sorted({x['date'] for x in p.get('sessions', [])} | set(days)),
-        'study_days_total': len({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p['log'] if e[1] != 'restored'}) + p.get('restored_days', 0),
+        'days_log': sorted(studied),
+        'study_days_total': study_days_total(p),
         'minutes_total': sum(x['minutes'] for x in p.get('sessions', [])) + p.get('restored_minutes', 0),
         'minutes_last_7': sum(x['minutes'] for x in p.get('sessions', []) if (day - d(x['date'])).days < 7),
         'standards': standards_practiced(p),
@@ -297,7 +340,7 @@ def snapshot(p):
     boxes = ''.join(str(p['cards'].get(i, {}).get('box', 0)) for i in ids)
     last = max((c['last'] for c in p['cards'].values()), default=None)
     m = ','.join(f"{x['date']}:{x['right']}/{x['asked']}" for x in p['mocks'][-4:])
-    days = len({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p['log'] if e[1] != 'restored'}) + p.get('restored_days', 0)
+    days = study_days_total(p)
     mins = sum(x['minutes'] for x in p.get('sessions', [])) + p.get('restored_minutes', 0)
     ever = set(p.get('ever_seen', []))
     extra = f" delivered={delivered_days(p)}"
@@ -347,14 +390,19 @@ def delivered_days(p):
     every day with a logged session or answer was a delivered day, plus any count carried by restore."""
     if 'delivered' in p:
         return len(set(p['delivered'])) + p.get('restored_delivered', 0)
-    return len({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'}) \
-        + p.get('restored_delivered', p.get('restored_days', 0))
+    dates = {x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'}
+    if not p.get('restored_delivered') and not p.get('restored_days'):
+        dates |= {m['date'] for m in p.get('mocks', []) if m.get('date')}
+    return len(dates) + p.get('restored_delivered', p.get('restored_days', 0))
 
 
 def migrate_delivered(p):
     """Older progress files (before Dec 2026) have no 'delivered' list: start it from the study days already logged."""
     if 'delivered' not in p:
-        p['delivered'] = sorted({x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'})
+        dates = {x['date'] for x in p.get('sessions', [])} | {e[0] for e in p.get('log', []) if e[1] != 'restored'}
+        if not p.get('restored_delivered') and not p.get('restored_days'):
+            dates |= {m['date'] for m in p.get('mocks', []) if m.get('date')}
+        p['delivered'] = sorted(dates)
         if 'restored_delivered' not in p and p.get('restored_days'):
             p['restored_delivered'] = p['restored_days']
     return p
@@ -609,6 +657,9 @@ def main():
     a = sp.add_parser('restart'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True); a.add_argument('--salt')
     a = sp.add_parser('pause'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True)
     a = sp.add_parser('resume'); a.add_argument('--progress', required=True); a.add_argument('--date', required=True)
+    a = sp.add_parser('set-interview'); a.add_argument('--profile', required=True)
+    a.add_argument('--date', help='YYYY-MM-DD'); a.add_argument('--clear', action='store_true')
+    a.add_argument('--progress', help='progress.json to update too; default: progress.json next to the profile')
     sp.add_parser('validate')
     x = ap.parse_args()
 
@@ -691,6 +742,18 @@ def main():
         p = json.loads(Path(x.progress).read_text())
         r = resume(p, d(x.date))
         Path(x.progress).write_text(json.dumps(p, indent=1))
+        out(r)
+    elif x.cmd == 'set-interview':
+        if bool(x.clear) == bool(x.date):
+            ap.error('set-interview requires exactly one of --date YYYY-MM-DD or --clear')
+        profile_path = Path(x.profile)
+        profile = json.loads(profile_path.read_text())
+        progress_path = Path(x.progress) if x.progress else profile_path.parent / 'progress.json'
+        progress = json.loads(progress_path.read_text()) if progress_path.exists() else None
+        r = set_interview(profile, None if x.clear else d(x.date), progress)
+        profile_path.write_text(json.dumps(profile, indent=1))
+        if progress is not None:
+            progress_path.write_text(json.dumps(progress, indent=1))
         out(r)
     elif x.cmd == 'validate':
         r = validate(); out(r); sys.exit(0 if r['ok'] else 1)
