@@ -278,8 +278,8 @@ class StartOverAndDelivered(unittest.TestCase):
     def test_old_file_without_delivered_migrates(self):
         p, d2 = self._two_days()
         del p['delivered']  # a progress file written before Dec 2026
-        self.assertEqual(C.stats(p, d2)['days_delivered'], 2)  # default: the study days already logged
-        self.assertEqual(C.mark_delivered(p, d2 + dt.timedelta(days=1)), 3)
+        self.assertEqual(C.stats(p, d2)['days_delivered'], 3)  # two drill days plus the mock on 2026-11-29
+        self.assertEqual(C.mark_delivered(p, d2 + dt.timedelta(days=1)), 4)
         old_line = re.sub(r' delivered=\d+', '', C.snapshot(p))  # a memory line saved before Dec 2026
         self.assertNotIn('delivered=', old_line)
         q = C.restore(old_line, 't')
@@ -366,6 +366,72 @@ class StartOverAndDelivered(unittest.TestCase):
         # The paused day must not zero it.
         self.assertEqual(C.stats(q, d2 + dt.timedelta(days=1))['streak'], 1)
 
+    def test_mock_only_day_counts_toward_streak(self):
+        """A mock with no record() calls (a perfect sitting, or any session not in the answer log)
+        still counts as a study day for the streak and study_days_total."""
+        p = C.init('2025', False, 10, '2026-12-07', salt='t')
+        day = dt.date(2026, 12, 7)
+        p['mocks'].append({'date': '2026-12-07', 'right': 6, 'wrong': 0, 'asked': 6, 'passed': True})
+        C.log_session(p, day, 2, 'mock')
+        self.assertEqual(p['log'], [])
+        s = C.stats(p, day)
+        self.assertEqual(s['streak'], 1)
+        self.assertEqual(s['study_days'], 1)
+        self.assertEqual(s['study_days_total'], 1)
+        # mocks alone, with no session and no log, also count
+        q = C.init('2025', False, 10, '2026-12-07', salt='t')
+        q['mocks'].append({'date': '2026-12-07', 'right': 6, 'wrong': 0, 'asked': 6, 'passed': True})
+        self.assertEqual(C.stats(q, day)['streak'], 1)
+        self.assertEqual(C.stats(q, day)['study_days_total'], 1)
+
+    def test_streak_holds_across_paused_day_after_a_mock_day(self):
+        p = C.init('2025', False, 10, '2026-12-06', salt='t')
+        mock_day, gap, nxt = dt.date(2026, 12, 6), dt.date(2026, 12, 7), dt.date(2026, 12, 8)
+        p['mocks'].append({'date': '2026-12-06', 'right': 6, 'wrong': 0, 'asked': 6, 'passed': True})
+        C.log_session(p, mock_day, 2, 'mock')
+        self.assertEqual(C.stats(p, mock_day)['streak'], 1)
+        C.pause(p, gap)
+        self.assertEqual(C.stats(p, gap)['streak'], 1)
+        C.resume(p, nxt)
+        t = C.today(p, nxt)
+        for cid in t['reviews'] + t['new']:
+            C.record(p, nxt, cid, 'right')
+        C.log_session(p, nxt, 8, 'drill')
+        self.assertEqual(C.stats(p, nxt)['streak'], 2)
+        self.assertIn(gap.isoformat(), p['paused_days'])
+
+    def test_set_interview(self):
+        profile = {'interview': None, 'daily': 10}
+        progress = C.init('2025', False, 10, '2026-12-07', salt='t')
+        self.assertIsNone(progress.get('interview'))
+        r = C.set_interview(profile, dt.date(2027, 2, 15), progress)
+        self.assertEqual(r, {'ok': True, 'interview': '2027-02-15'})
+        self.assertEqual(profile['interview'], '2027-02-15')
+        self.assertEqual(progress['interview'], '2027-02-15')
+        self.assertEqual(C.stats(progress, dt.date(2026, 12, 7))['days_to_interview'], 70)
+        r = C.set_interview(profile, None, progress)
+        self.assertEqual(r, {'ok': True, 'interview': None})
+        self.assertIsNone(profile['interview'])
+        self.assertIsNone(progress['interview'])
+        self.assertIsNone(C.stats(progress, dt.date(2026, 12, 7))['days_to_interview'])
+
+    def test_cli_set_interview(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            profile = td / 'profile.json'
+            progress = td / 'progress.json'
+            profile.write_text(json.dumps({'interview': None, 'daily': 10}))
+            progress.write_text(json.dumps(C.init('2025', False, 10, '2026-12-07', salt='t'), indent=1))
+            run = lambda *a: json.loads(subprocess.run([sys.executable, str(ROOT / 'scripts' / 'civics.py'), *a],
+                                                       capture_output=True, text=True, check=True).stdout)
+            self.assertEqual(run('set-interview', '--profile', str(profile), '--date', '2027-02-15')['interview'],
+                             '2027-02-15')
+            self.assertEqual(json.loads(profile.read_text())['interview'], '2027-02-15')
+            self.assertEqual(json.loads(progress.read_text())['interview'], '2027-02-15')
+            self.assertIsNone(run('set-interview', '--profile', str(profile), '--clear')['interview'])
+            self.assertIsNone(json.loads(profile.read_text())['interview'])
+            self.assertIsNone(json.loads(progress.read_text())['interview'])
 
 
 if __name__ == '__main__':
